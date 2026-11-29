@@ -1,0 +1,5 @@
+jars/*.jar
+__pycache__/
+*.pyc
+spark/data/sms.zip
+spark/data/readme
