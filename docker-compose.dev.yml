@@ -1,16 +1,27 @@
 services:
   minio:
-    image: soldevelo/minio:2025.10
+    image: cgr.dev/chainguard/minio:latest
+    user: root
+    command: server /data --console-address ":9001"
     ports:
       - "9000:9000"
       - "9001:9001"
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
-      MINIO_DEFAULT_BUCKETS: lakehouse
-      MINIO_CONSOLE_PORT_NUMBER: "9001"
     volumes:
-      - minio_data:/bitnami/minio/data
+      - minio_data:/data
+
+  minio-init:
+    image: cgr.dev/chainguard/minio-client:latest-dev
+    depends_on:
+      - minio
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until mc alias set local http://minio:9000 minioadmin minioadmin; do sleep 2; done
+        mc mb --ignore-existing local/lakehouse
+        for layer in bronze silver gold models; do echo init | mc pipe local/lakehouse/$$layer/.keep; done
 
   spark-master:
     build: ./spark
