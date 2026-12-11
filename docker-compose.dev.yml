@@ -22,6 +22,34 @@ services:
         until mc alias set local http://minio:9000 minioadmin minioadmin; do sleep 2; done
         mc mb --ignore-existing local/lakehouse
         for layer in bronze silver gold models; do echo init | mc pipe local/lakehouse/$$layer/.keep; done
+  
+  jars-init:
+    image: curlimages/curl:8.11.1
+    user: root
+    volumes:
+      - ./jars:/jars
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        jars="
+        org/apache/hudi/hudi-spark3.5-bundle_2.12/0.15.0/hudi-spark3.5-bundle_2.12-0.15.0.jar
+        org/apache/spark/spark-sql-kafka-0-10_2.12/3.5.3/spark-sql-kafka-0-10_2.12-3.5.3.jar
+        org/apache/spark/spark-token-provider-kafka-0-10_2.12/3.5.3/spark-token-provider-kafka-0-10_2.12-3.5.3.jar
+        org/apache/kafka/kafka-clients/3.4.1/kafka-clients-3.4.1.jar
+        org/apache/commons/commons-pool2/2.11.1/commons-pool2-2.11.1.jar
+        org/apache/hadoop/hadoop-aws/3.3.4/hadoop-aws-3.3.4.jar
+        com/amazonaws/aws-java-sdk-bundle/1.12.262/aws-java-sdk-bundle-1.12.262.jar
+        "
+        for path in $$jars; do
+          file=/jars/$${path##*/}
+          if [ ! -f "$$file" ]; then
+            echo "Downloading $${path##*/}"
+            curl -fsSL --retry 3 -o "$$file.part" "https://repo1.maven.org/maven2/$$path"
+            mv "$$file.part" "$$file"
+          fi
+        done
+        ls -lh /jars
 
   spark-master:
     build: ./spark
