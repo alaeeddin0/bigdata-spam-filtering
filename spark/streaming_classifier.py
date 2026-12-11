@@ -15,6 +15,7 @@ CHECKPOINT_SILVER = "s3a://lakehouse/checkpoints/silver/"
 spark = (
     SparkSession.builder.appName("streaming_classifier")
     .config("spark.executor.memory", "512m")
+    .config("spark.cores.max", "1")
     .config("spark.sql.shuffle.partitions", "2")
     # S3A / MinIO
     .config("spark.hadoop.fs.s3a.endpoint", "http://minio:9000")

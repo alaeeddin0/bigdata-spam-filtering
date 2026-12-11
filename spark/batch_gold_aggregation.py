@@ -9,6 +9,7 @@ GOLD_SENDERS_PATH = "s3a://lakehouse/gold/top_senders_hudi/"
 spark = (
     SparkSession.builder.appName("batch_gold_aggregation")
     .config("spark.executor.memory", "512m")
+    .config("spark.cores.max", "1")
     .config("spark.sql.shuffle.partitions", "2")
     # S3A / MinIO
     .config("spark.hadoop.fs.s3a.endpoint", "http://minio:9000")
