@@ -64,6 +64,8 @@ services:
     depends_on:
       jars-init:
         condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
 
   spark-worker:
     build: ./spark
