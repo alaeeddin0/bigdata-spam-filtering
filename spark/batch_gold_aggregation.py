@@ -1,5 +1,6 @@
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
+from hudi_utils import write_to_hudi_gold
 
 SILVER_PATH = "s3a://lakehouse/silver/messages_hudi/"
 GOLD_DAILY_PATH = "s3a://lakehouse/gold/daily_stats_hudi/"
@@ -25,18 +26,6 @@ spark = (
 )
 spark.sparkContext.setLogLevel("WARN")
 
-# Fonction temporaire, a remplacer par write_to_hudi_gold de Houssam
-def write_to_hudi_gold(df, path, table_name, record_key):
-    options = {
-        "hoodie.table.name": table_name,
-        "hoodie.datasource.write.recordkey.field": record_key,
-        "hoodie.datasource.write.precombine.field": "updated_at",
-        "hoodie.datasource.write.operation": "upsert",
-        "hoodie.datasource.write.table.type": "COPY_ON_WRITE",
-        "hoodie.datasource.write.keygenerator.class": "org.apache.hudi.keygen.NonpartitionedKeyGenerator",
-        "hoodie.metadata.enable": "false",
-    }
-    df.write.format("hudi").options(**options).mode("overwrite").save(path)
 
 # 1. Lecture de Silver
 silver = spark.read.format("hudi").load(SILVER_PATH)
