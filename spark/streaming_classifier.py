@@ -72,7 +72,7 @@ cleaned = (
     .withColumn("clean_text", F.regexp_replace("clean_text", r"[^a-z0-9\s]", " "))
 )
 
-# 4. Ecriture Hudi Silver (fonction temporaire, a remplacer par celle de Houssam)
+# 4. Ecriture Hudi Silver
 def score_and_save(batch_df, batch_id):
     if batch_df.rdd.isEmpty():
         return
