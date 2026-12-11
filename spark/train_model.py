@@ -5,13 +5,14 @@ from pyspark.ml.feature import Tokenizer, StopWordsRemover, HashingTF, IDF
 from pyspark.ml.classification import LogisticRegression
 from pyspark.ml.evaluation import MulticlassClassificationEvaluator
 
-DATA_PATH = "file:///opt/spark-apps/data/SMSSpamCollection"
+DATA_PATH = "file:///opt/spark-apps/data/spam.csv"
 MODEL_PATH = "s3a://lakehouse/models/spam_classifier/"
 METRICS_PATH = "s3a://lakehouse/models/metrics/"
 
 spark = (
     SparkSession.builder.appName("train_spam_model")
     .config("spark.executor.memory", "512m")
+    .config("spark.cores.max", "1")
     .config("spark.hadoop.fs.s3a.endpoint", "http://minio:9000")
     .config("spark.hadoop.fs.s3a.access.key", "minioadmin")
     .config("spark.hadoop.fs.s3a.secret.key", "minioadmin")
@@ -22,8 +23,17 @@ spark = (
 )
 spark.sparkContext.setLogLevel("WARN")
 
-# 1. Chargement
-raw = spark.read.csv(DATA_PATH, sep="\t", schema="label_str STRING, text STRING")
+# 1. Chargement (Kaggle spam.csv: v1 = label, v2 = text)
+raw = (
+    spark.read.option("header", "true")
+    .option("encoding", "ISO-8859-1")
+    .option("multiLine", "true")
+    .option("quote", '"')
+    .option("escape", '"')
+    .csv(DATA_PATH)
+    .select(F.col("v1").alias("label_str"), F.col("v2").alias("text"))
+    .filter(F.col("label_str").isin("spam", "ham"))
+)
 df = (
     raw.dropna()
     .withColumn("label", F.when(F.col("label_str") == "spam", 1.0).otherwise(0.0))
