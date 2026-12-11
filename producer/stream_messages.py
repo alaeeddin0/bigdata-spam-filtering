@@ -13,7 +13,7 @@ from kafka.errors import NoBrokersAvailable
 BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "localhost:9092")
 TOPIC = os.getenv("KAFKA_TOPIC", "raw_messages")
 RATE = float(os.getenv("MSG_PER_SEC", "10"))
-DATASET = os.getenv("DATASET_PATH", "data/SMSSpamCollection")
+DATASET = os.getenv("DATASET_PATH", "data/spam.csv")
 LOOP_FOREVER = os.getenv("LOOP_FOREVER", "true").lower() == "true"
 SPREAD_DAYS = int(os.getenv("TS_SPREAD_DAYS", "0"))
 
