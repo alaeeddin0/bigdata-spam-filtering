@@ -1,5 +1,34 @@
-jars/*.jar
-__pycache__/
-*.pyc
+# Données brutes et lakehouse local
+data/*
+!data/.gitkeep
+data/silver/
+data/gold/
+*.parquet
+*.joblib
 spark/data/sms.zip
 spark/data/readme
+
+# Dépendances JAR lourdes (à télécharger via script ou volume Docker)
+jars/*.jar
+
+# Environnements Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Logs et fichiers temporaires Airflow / Spark
+airflow/logs/*
+!airflow/logs/.gitkeep
+airflow/logs/
+*.log
+derby.log
+metastore_db/
+spark-warehouse/
+
+# IDE & Système
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
