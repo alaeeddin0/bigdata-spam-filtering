@@ -2,6 +2,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StructType, StructField, StringType
 from pyspark.ml import PipelineModel
+from hudi_utils import write_to_hudi_silver
 
 KAFKA_SERVERS = "kafka:29092"
 TOPIC = "raw_messages"
@@ -72,7 +73,7 @@ cleaned = (
 )
 
 # 4. Ecriture Hudi Silver (fonction temporaire, a remplacer par celle de Houssam)
-def write_to_hudi_silver(batch_df, batch_id):
+def score_and_save(batch_df, batch_id):
     if batch_df.rdd.isEmpty():
         return
     scored = model.transform(batch_df)
@@ -80,20 +81,12 @@ def write_to_hudi_silver(batch_df, batch_id):
         "message_id", "sender", "content", "clean_text", "timestamp", "true_label",
         F.when(F.col("prediction") == 1.0, "spam").otherwise("ham").alias("predicted_label"),
     )
-    hudi_options = {
-        "hoodie.table.name": "messages_classified",
-        "hoodie.datasource.write.recordkey.field": "message_id",
-        "hoodie.datasource.write.precombine.field": "timestamp",
-        "hoodie.datasource.write.operation": "upsert",
-        "hoodie.datasource.write.table.type": "COPY_ON_WRITE",
-        "hoodie.datasource.write.keygenerator.class": "org.apache.hudi.keygen.NonpartitionedKeyGenerator",
-        "hoodie.metadata.enable": "false",
-    }
-    out.write.format("hudi").options(**hudi_options).mode("append").save(SILVER_PATH)
+    write_to_hudi_silver(out, SILVER_PATH)
     out.select("message_id", "sender", "predicted_label", "true_label").show(truncate=False)
 
+
 silver_query = (
-    cleaned.writeStream.foreachBatch(write_to_hudi_silver)
+    cleaned.writeStream.foreachBatch(score_and_save)
     .option("checkpointLocation", CHECKPOINT_SILVER)
     .start()
 )
