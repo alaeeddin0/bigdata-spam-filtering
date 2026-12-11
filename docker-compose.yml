@@ -1,0 +1,328 @@
+x-airflow-common: &airflow-common
+  build: ./airflow
+  image: il15-airflow:latest
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres-airflow/airflow
+    AIRFLOW__CORE__FERNET_KEY: ''
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    MINIO_ENDPOINT: 'http://minio:9000'
+    MINIO_ACCESS_KEY: 'minioadmin'
+    MINIO_SECRET_KEY: 'minioadmin'
+    MINIO_BUCKET: 'lakehouse'
+    SILVER_PATH: 'silver/messages_hudi'
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/logs:/opt/airflow/logs
+    - ./airflow/plugins:/opt/airflow/plugins
+    - ./spark:/opt/spark-apps
+    - ./jars:/opt/extra-jars
+  networks:
+    - lakehouse-net
+
+services:
+  # ==================== PARTIE 2 : MINIO & JARS ====================
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: minio
+    user: root
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - minio_data:/data
+    networks:
+      - lakehouse-net
+
+  minio-init:
+    image: cgr.dev/chainguard/minio-client:latest-dev
+    container_name: minio-init
+    restart: "no"
+    depends_on:
+      - minio
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until mc alias set local http://minio:9000 minioadmin minioadmin; do sleep 2; done
+        mc mb --ignore-existing local/lakehouse
+        for layer in bronze silver gold models; do echo init | mc pipe local/lakehouse/$$layer/.keep; done
+    networks:
+      - lakehouse-net
+
+  jars-init:
+    image: curlimages/curl:8.11.1
+    container_name: jars-init
+    user: root
+    restart: "no"
+    volumes:
+      - ./jars:/jars
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        jars="
+        org/apache/hudi/hudi-spark3.5-bundle_2.12/0.15.0/hudi-spark3.5-bundle_2.12-0.15.0.jar
+        org/apache/spark/spark-sql-kafka-0-10_2.12/3.5.3/spark-sql-kafka-0-10_2.12-3.5.3.jar
+        org/apache/spark/spark-token-provider-kafka-0-10_2.12/3.5.3/spark-token-provider-kafka-0-10_2.12-3.5.3.jar
+        org/apache/kafka/kafka-clients/3.4.1/kafka-clients-3.4.1.jar
+        org/apache/commons/commons-pool2/2.11.1/commons-pool2-2.11.1.jar
+        org/apache/hadoop/hadoop-aws/3.3.4/hadoop-aws-3.3.4.jar
+        com/amazonaws/aws-java-sdk-bundle/1.12.262/aws-java-sdk-bundle-1.12.262.jar
+        "
+        for path in $$jars; do
+          file=/jars/$${path##*/}
+          if [ ! -f "$$file" ]; then
+            echo "Downloading $${path##*/}"
+            curl -fsSL --retry 3 -o "$$file.part" "https://repo1.maven.org/maven2/$$path"
+            mv "$$file.part" "$$file"
+          fi
+        done
+        ls -lh /jars
+    networks:
+      - lakehouse-net
+
+  # ==================== PARTIE 1 : KAFKA (KRAFT) & PRODUCER ====================
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: kafka
+    ports:
+      - "9092:9092"
+    mem_limit: 1g
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: INTERNAL://kafka:29092,CONTROLLER://kafka:29093,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx512m"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server kafka:29092 --list"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    networks:
+      - lakehouse-net
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: kafka-init
+    restart: "no"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command: >
+      "kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists
+      --topic raw_messages --partitions 3 --replication-factor 1"
+    networks:
+      - lakehouse-net
+
+  producer:
+    build: ./producer
+    container_name: producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      KAFKA_TOPIC: raw_messages
+      MSG_PER_SEC: "10"
+      TS_SPREAD_DAYS: "7"
+    networks:
+      - lakehouse-net
+
+  # ==================== PARTIE 3 : APACHE SPARK & STREAMING SILVER ====================
+  spark-master:
+    build: ./spark
+    container_name: spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    ports:
+      - "8081:8080"
+      - "7077:7077"
+    volumes:
+      - ./jars:/opt/extra-jars
+      - ./spark:/opt/spark-apps
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; s=socket.create_connection((socket.gethostname(), 7077), 2); s.close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      jars-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    networks:
+      - lakehouse-net
+
+  spark-worker:
+    build: ./spark
+    container_name: spark-worker
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      jars-init:
+        condition: service_completed_successfully
+    environment:
+      SPARK_WORKER_MEMORY: 1g
+      SPARK_WORKER_CORES: 2
+    volumes:
+      - ./jars:/opt/extra-jars
+      - ./spark:/opt/spark-apps
+    mem_limit: 2g
+    networks:
+      - lakehouse-net
+
+  spark-train-init:
+    build: ./spark
+    container_name: spark-train-init
+    restart: "no"
+    command: /opt/spark/bin/spark-submit --master spark://spark-master:7077 --driver-memory 512m /opt/spark-apps/train_model.py
+    volumes:
+      - ./jars:/opt/extra-jars
+      - ./spark:/opt/spark-apps
+    mem_limit: 1536m
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      spark-worker:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
+      jars-init:
+        condition: service_completed_successfully
+    networks:
+      - lakehouse-net
+
+  spark-streaming:
+    build: ./spark
+    container_name: spark-streaming
+    restart: unless-stopped
+    command: /opt/spark/bin/spark-submit --master spark://spark-master:7077 --driver-memory 512m /opt/spark-apps/streaming_classifier.py
+    volumes:
+      - ./jars:/opt/extra-jars
+      - ./spark:/opt/spark-apps
+    mem_limit: 1536m
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      spark-worker:
+        condition: service_started
+      spark-train-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    networks:
+      - lakehouse-net
+
+  # ==================== PARTIE 4 : AIRFLOW & DASHBOARD STREAMLIT ====================
+  postgres-airflow:
+    image: postgres:15-alpine
+    container_name: postgres-airflow
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 5
+    networks:
+      - lakehouse-net
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    restart: "no"
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        airflow users create --username admin --firstname Alaa --lastname Admin --role Admin --email admin@il15.local --password admin || true
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    command: webserver
+    ports:
+      - "8082:8080"
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    command: scheduler
+    mem_limit: 2g
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      jars-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_healthy
+
+  dashboard:
+    build: ./dashboard
+    image: il15-dashboard:latest
+    container_name: dashboard
+    environment:
+      MINIO_ENDPOINT: 'http://minio:9000'
+      MINIO_ACCESS_KEY: 'minioadmin'
+      MINIO_SECRET_KEY: 'minioadmin'
+      MINIO_BUCKET: 'lakehouse'
+      SILVER_PATH: 'silver/messages_hudi'
+      GOLD_DAILY_PATH: 'gold/daily_stats_hudi'
+      GOLD_SENDERS_PATH: 'gold/top_senders_hudi'
+      METRICS_PATH: 'models/metrics'
+    volumes:
+      - ./dashboard:/app
+    ports:
+      - "8501:8501"
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    networks:
+      - lakehouse-net
+
+networks:
+  lakehouse-net:
+    driver: bridge
+
+volumes:
+  minio_data:
+  postgres_data:

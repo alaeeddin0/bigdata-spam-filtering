@@ -1,16 +1,26 @@
 from datetime import datetime, timedelta
 import os
-import pandas as pd
+import re
 from airflow import DAG
-from airflow.operators.python import PythonOperator, BranchPythonOperator
+from airflow.operators.python import PythonOperator
 from airflow.operators.bash import BashOperator
-from airflow.operators.empty import EmptyOperator
 
-STORAGE_TYPE = os.getenv("STORAGE_TYPE", "local")
+MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://minio:9000")
+MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
+MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin")
 MINIO_BUCKET = os.getenv("MINIO_BUCKET", "lakehouse")
-LOCAL_SILVER_PATH = "/opt/airflow/data/silver/messages_clean.parquet"
-S3_SILVER_PATH = f"{MINIO_BUCKET}/silver/messages_clean.parquet"
-MIN_SAMPLES_FOR_ML = 50
+SILVER_PATH = os.getenv("SILVER_PATH", "silver/messages_hudi").strip("/")
+
+REQUIRED_SILVER_COLS = {"message_id", "sender", "content", "clean_text", "timestamp", "predicted_label"}
+_HUDI_FILE_RE = re.compile(r"^(.+)_([^_]+)_(\d{14,})\.parquet$")
+
+SPARK_SUBMIT_CMD = (
+    "PYTHONPATH=/opt/spark-apps spark-submit "
+    "--master spark://spark-master:7077 "
+    "--driver-memory 512m "
+    "--conf spark.driver.extraClassPath=/opt/extra-jars/* "
+    "--conf spark.executor.extraClassPath=/opt/extra-jars/* "
+)
 
 default_args = {
     "owner": "alaa",
@@ -20,90 +30,99 @@ default_args = {
 }
 
 
-def get_s3_fs():
-    import s3fs
-    return s3fs.S3FileSystem(
-        key=os.getenv("MINIO_ACCESS_KEY", "minioadmin"),
-        secret=os.getenv("MINIO_SECRET_KEY", "minioadmin"),
-        client_kwargs={"endpoint_url": os.getenv("MINIO_ENDPOINT", "http://minio:9000")},
-    )
+def _select_active_hudi_files(all_files):
+    parquet_files = [
+        f for f in all_files
+        if f.endswith(".parquet")
+        and "/.hoodie/" not in f
+        and not os.path.basename(f).startswith(".")
+    ]
+    hudi_groups = {}
+    non_hudi = []
+    for f in parquet_files:
+        parent, name = f.rsplit("/", 1) if "/" in f else ("", f)
+        match = _HUDI_FILE_RE.match(name)
+        if match:
+            file_id, _, commit_ts = match.groups()
+            key = (parent, file_id)
+            if key not in hudi_groups or commit_ts > hudi_groups[key][0]:
+                hudi_groups[key] = (commit_ts, f)
+        else:
+            non_hudi.append(f)
+    return [entry[1] for entry in hudi_groups.values()] + non_hudi
 
 
 def check_silver_quality():
-    if STORAGE_TYPE == "minio":
-        fs = get_s3_fs()
-        if not fs.exists(S3_SILVER_PATH):
-            raise FileNotFoundError(f"Fichier Silver introuvable sur MinIO : s3://{S3_SILVER_PATH}")
-        with fs.open(S3_SILVER_PATH, "rb") as f:
-            df = pd.read_parquet(f)
-    else:
-        if not os.path.exists(LOCAL_SILVER_PATH):
-            raise FileNotFoundError(f"Fichier Silver introuvable en local : {LOCAL_SILVER_PATH}")
-        df = pd.read_parquet(LOCAL_SILVER_PATH)
+    import pandas as pd
+    import s3fs
+
+    fs = s3fs.S3FileSystem(
+        key=MINIO_ACCESS_KEY,
+        secret=MINIO_SECRET_KEY,
+        client_kwargs={"endpoint_url": MINIO_ENDPOINT},
+        use_listings_cache=False,
+        skip_instance_cache=True,
+    )
+
+    full_path = f"{MINIO_BUCKET}/{SILVER_PATH}"
+    if not fs.exists(full_path):
+        raise FileNotFoundError(f"Zone Silver introuvable sur MinIO : s3a://{full_path}/")
+
+    parquet_files = _select_active_hudi_files(fs.find(full_path))
+    if not parquet_files:
+        raise FileNotFoundError(f"Aucun fichier Parquet actif trouvé dans s3a://{full_path}/")
+
+    frames = []
+    for pfile in parquet_files:
+        with fs.open(pfile, "rb") as f:
+            frames.append(pd.read_parquet(f))
+
+    df = pd.concat(frames, ignore_index=True)
+    if "_hoodie_record_key" in df.columns and "_hoodie_commit_time" in df.columns:
+        df = df.sort_values("_hoodie_commit_time", ascending=True).drop_duplicates(
+            subset=["_hoodie_record_key"], keep="last"
+        )
 
     row_count = len(df)
     if row_count == 0:
-        raise ValueError("Contrôle qualité échoué : la table Silver est vide.")
+        raise ValueError("Contrôle qualité échoué : la table Silver Hudi est vide.")
 
-    if df["text"].isnull().sum() > 0 or df["is_spam"].isnull().sum() > 0:
-        raise ValueError("Contrôle qualité échoué : valeurs nulles détectées dans 'text' ou 'is_spam'.")
+    missing_cols = REQUIRED_SILVER_COLS - set(df.columns)
+    if missing_cols:
+        raise ValueError(f"Contrôle qualité échoué : colonnes manquantes dans Silver : {sorted(missing_cols)}")
 
-    classes = set(df["is_spam"].unique())
-    if not {0, 1}.issubset(classes):
-        raise ValueError(f"Contrôle qualité échoué : les deux classes (0 et 1) sont requises, trouvé : {classes}")
+    for col in ("message_id", "timestamp", "predicted_label"):
+        if df[col].isnull().any():
+            raise ValueError(f"Contrôle qualité échoué : valeurs nulles détectées dans '{col}'.")
 
-    print(f"✅ Contrôle qualité réussi ({STORAGE_TYPE.upper()}) : {row_count} lignes valides.")
+    counts = df["predicted_label"].value_counts().to_dict()
+    print(f"Contrôle qualité Silver réussi (s3a://{full_path}/) : {row_count} messages ({counts}).")
     return row_count
-
-
-def decide_ml_retraining(**context):
-    row_count = context["ti"].xcom_pull(task_ids="check_silver_quality")
-    if row_count and row_count >= MIN_SAMPLES_FOR_ML:
-        return "retrain_ml_model"
-    return "skip_ml_retraining"
 
 
 with DAG(
     dag_id="il15_spam_batch_orchestration",
     default_args=default_args,
-    description="Pipeline hybride (Local/MinIO) : Qualité Silver -> Agrégats Parallèles -> ML",
+    description="Orchestration Lakehouse (MinIO + Spark + Hudi) : Qualité Silver -> Gold SQL -> Réentraînement MLlib",
     schedule_interval="@daily",
     start_date=datetime(2026, 11, 1),
     catchup=False,
-    tags=["bigdata", "il15", "spam"],
+    tags=["bigdata", "il15", "spam", "lakehouse"],
 ) as dag:
 
-    t1_quality = PythonOperator(
+    t1_check_silver = PythonOperator(
         task_id="check_silver_quality",
         python_callable=check_silver_quality,
     )
 
-    t2_daily_stats = BashOperator(
-        task_id="compute_daily_gold_stats",
-        bash_command="python /opt/airflow/spark/batch_gold_and_ml.py daily_stats",
+    t2_gold_aggregation = BashOperator(
+        task_id="run_gold_aggregation",
+        bash_command=f"{SPARK_SUBMIT_CMD}/opt/spark-apps/batch_gold_aggregation.py",
     )
 
-    t2_suspects = BashOperator(
-        task_id="compute_suspect_senders",
-        bash_command="python /opt/airflow/spark/batch_gold_and_ml.py suspects",
-    )
-
-    t3_branch = BranchPythonOperator(
-        task_id="decide_ml_retraining",
-        python_callable=decide_ml_retraining,
-    )
-
-    t4_retrain_ml = BashOperator(
+    t3_retrain_ml = BashOperator(
         task_id="retrain_ml_model",
-        bash_command="python /opt/airflow/spark/batch_gold_and_ml.py train_ml",
+        bash_command=f"{SPARK_SUBMIT_CMD}/opt/spark-apps/train_model.py",
     )
 
-    t4_skip_ml = EmptyOperator(task_id="skip_ml_retraining")
-
-    t5_end = EmptyOperator(
-        task_id="pipeline_completed",
-        trigger_rule="none_failed_min_one_success",
-    )
-
-    t1_quality >> [t2_daily_stats, t2_suspects] >> t3_branch
-    t3_branch >> [t4_retrain_ml, t4_skip_ml] >> t5_end
+    t1_check_silver >> t2_gold_aggregation >> t3_retrain_ml

@@ -1,0 +1,5 @@
+{"message_id":"t001","sender":"+212600000001","content":"Congratulations! You won a free iPhone, click here now to claim your prize","timestamp":"2026-11-29T18:30:00Z","true_label":"spam"}
+{"message_id":"t002","sender":"+212600000002","content":"Hey, are we still meeting at 6pm for dinner?","timestamp":"2026-11-29T18:31:00Z","true_label":"ham"}
+{"message_id":"t003","sender":"+212600000001","content":"URGENT! Your account is suspended, call 09061234567 now to win cash","timestamp":"2026-11-29T18:32:00Z","true_label":"spam"}
+{"message_id":"t004","sender":"+212600000003","content":"Ok see you tomorrow at the office","timestamp":"2026-11-29T18:33:00Z","true_label":"ham"}
+{"message_id":"t005","sender":"+212600000001","content":"FREE entry in a weekly competition to win tickets, text WIN to 80086","timestamp":"2026-11-29T18:34:00Z","true_label":"spam"}
