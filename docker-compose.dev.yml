@@ -1,33 +1,80 @@
 services:
   minio:
-    image: soldevelo/minio:2025.10
+    image: cgr.dev/chainguard/minio:latest
+    user: root
+    command: server /data --console-address ":9001"
     ports:
       - "9000:9000"
       - "9001:9001"
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
-      MINIO_DEFAULT_BUCKETS: lakehouse
-      MINIO_CONSOLE_PORT_NUMBER: "9001"
     volumes:
-      - minio_data:/bitnami/minio/data
+      - minio_data:/data
+
+  minio-init:
+    image: cgr.dev/chainguard/minio-client:latest-dev
+    depends_on:
+      - minio
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until mc alias set local http://minio:9000 minioadmin minioadmin; do sleep 2; done
+        mc mb --ignore-existing local/lakehouse
+        for layer in bronze silver gold models; do echo init | mc pipe local/lakehouse/$$layer/.keep; done
+  
+  jars-init:
+    image: curlimages/curl:8.11.1
+    user: root
+    volumes:
+      - ./jars:/jars
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        jars="
+        org/apache/hudi/hudi-spark3.5-bundle_2.12/0.15.0/hudi-spark3.5-bundle_2.12-0.15.0.jar
+        org/apache/spark/spark-sql-kafka-0-10_2.12/3.5.3/spark-sql-kafka-0-10_2.12-3.5.3.jar
+        org/apache/spark/spark-token-provider-kafka-0-10_2.12/3.5.3/spark-token-provider-kafka-0-10_2.12-3.5.3.jar
+        org/apache/kafka/kafka-clients/3.4.1/kafka-clients-3.4.1.jar
+        org/apache/commons/commons-pool2/2.11.1/commons-pool2-2.11.1.jar
+        org/apache/hadoop/hadoop-aws/3.3.4/hadoop-aws-3.3.4.jar
+        com/amazonaws/aws-java-sdk-bundle/1.12.262/aws-java-sdk-bundle-1.12.262.jar
+        "
+        for path in $$jars; do
+          file=/jars/$${path##*/}
+          if [ ! -f "$$file" ]; then
+            echo "Downloading $${path##*/}"
+            curl -fsSL --retry 3 -o "$$file.part" "https://repo1.maven.org/maven2/$$path"
+            mv "$$file.part" "$$file"
+          fi
+        done
+        ls -lh /jars
 
   spark-master:
     build: ./spark
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
     ports:
-      - "8080:8080"
+      - "8081:8080"
       - "7077:7077"
     volumes:
       - ./jars:/opt/extra-jars
       - ./spark:/opt/spark-apps
     mem_limit: 2g
+    depends_on:
+      jars-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
 
   spark-worker:
     build: ./spark
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
     depends_on:
-      - spark-master
+      spark-master:
+        condition: service_started
+      jars-init:
+        condition: service_completed_successfully
     environment:
       SPARK_WORKER_MEMORY: 1g
       SPARK_WORKER_CORES: 2
@@ -35,6 +82,7 @@ services:
       - ./jars:/opt/extra-jars
       - ./spark:/opt/spark-apps
     mem_limit: 2g
+
   kafka:
     image: confluentinc/cp-kafka:7.6.1
     ports:
