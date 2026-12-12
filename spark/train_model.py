@@ -4,6 +4,7 @@ from pyspark.ml import Pipeline
 from pyspark.ml.feature import Tokenizer, StopWordsRemover, HashingTF, IDF
 from pyspark.ml.classification import LogisticRegression
 from pyspark.ml.evaluation import MulticlassClassificationEvaluator
+import json
 
 DATA_PATH = "file:///opt/spark-apps/data/spam.csv"
 MODEL_PATH = "s3a://lakehouse/models/spam_classifier/"
@@ -79,7 +80,20 @@ for k, v in metrics.items():
 
 # 5. Sauvegarde sur MinIO
 model.write().overwrite().save(MODEL_PATH)
-spark.createDataFrame([metrics]).coalesce(1).write.mode("overwrite").json(METRICS_PATH)
+jvm = spark._jvm
+hadoop_conf = spark._jsc.hadoopConfiguration()
+uri = jvm.java.net.URI(METRICS_PATH)
+fs = jvm.org.apache.hadoop.fs.FileSystem.get(uri, hadoop_conf)
+
+out_dir = jvm.org.apache.hadoop.fs.Path(METRICS_PATH)
+if fs.exists(out_dir):
+    fs.delete(out_dir, True)
+fs.mkdirs(out_dir)
+
+out_file = jvm.org.apache.hadoop.fs.Path(f"{METRICS_PATH.rstrip('/')}/metrics.json")
+stream = fs.create(out_file, True)
+stream.write(bytearray((json.dumps(metrics) + "\n").encode("utf-8")))
+stream.close()
 print("Modele sauvegarde:", MODEL_PATH)
 
 spark.stop()
