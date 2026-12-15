@@ -173,14 +173,6 @@ with st.sidebar:
         st.rerun()
 
     st.divider()
-    st.markdown("**Architecture Data Lakehouse (IL-15)**")
-    st.markdown(
-        "🥉 **Bronze :** `bronze/messages/` (JSON Kafka)  \n"
-        "🥈 **Silver :** `silver/messages_hudi/` (Hudi + MLlib)  \n"
-        "🥇 **Gold :** `gold/daily_stats_hudi/` & `top_senders_hudi/`  \n"
-        "🤖 **Modèle :** `models/spam_classifier/` (Spark MLlib)"
-    )
-    st.divider()
     st.caption(f"MinIO : `{MINIO_ENDPOINT}`  \nBucket : `{MINIO_BUCKET}`")
 
 
